@@ -1,6 +1,6 @@
 # whoamenu
 
-*whoamenu* is a small desktop launcher built with Rust and `eframe`/`egui`. It works like dmenu.
+*whoamenu* is a small Windows launcher built with Rust and Win32. It works like dmenu.
 
 It reads a list of options from standard input (for example, from a script) or runs on its own, then displays a simple always-on-top window where you can type to filter options in real time and select an item from the list. It can also be used to collect simple user input for scripts.
 
@@ -55,7 +55,22 @@ Command-line flags always override values from the configuration file.
 - `-sb` set selected item background color (`#RGB`, `#RRGGBB`, or color names)
 - `-sf` set selected item foreground color (`#RGB`, `#RRGGBB`, or color names)
 
+## Rendering
+
+The prompt and menu rows use Direct2D and DirectWrite with color fonts enabled.
+Windows supplies fallback glyphs for the selected font. Emoji coverage depends on
+the installed Windows fonts. The native single-line edit control may display
+emoji in monochrome. Window opacity applies to text and backgrounds together.
+
+Try this in PowerShell 7 to check Unicode input and output.
+
+```powershell
+"🚀 Launch", "👩🏽‍💻 Editor", "❤️ Favorites" | whoamenu -p "Choose " -fn "Consolas" -clip
+```
+
 ## Build
+
+Build on Windows 10 (version 1703 or newer) or Windows 11 with Rust and the Windows SDK.
 
 ```bash
 cargo build

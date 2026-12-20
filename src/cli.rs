@@ -1,7 +1,6 @@
 use clap::Parser;
-use eframe::egui::Color32;
 
-use crate::style::{find_matching_system_font_name, parse_color};
+use crate::style::parse_color;
 
 #[derive(Clone, Debug)]
 pub struct CliOptions {
@@ -17,10 +16,10 @@ pub struct CliOptions {
     pub vertical_spacing: i32,
     pub corner_radius: Option<f32>,
     pub transparency: Option<f32>,
-    pub normal_background: Option<Color32>,
-    pub normal_foreground: Option<Color32>,
-    pub selected_background: Option<Color32>,
-    pub selected_foreground: Option<Color32>,
+    pub normal_background: Option<[u8; 4]>,
+    pub normal_foreground: Option<[u8; 4]>,
+    pub selected_background: Option<[u8; 4]>,
+    pub selected_foreground: Option<[u8; 4]>,
 }
 
 impl CliOptions {
@@ -56,28 +55,6 @@ Choose one placement flag only (for example: `whoamenu -b` or `whoamenu -t`)."
             selected_background: parse_color(cli_args.selected_background.as_deref())?,
             selected_foreground: parse_color(cli_args.selected_foreground.as_deref())?,
         })
-    }
-
-    pub fn corner_radius_px(&self) -> u8 {
-        self.corner_radius
-            .map(|r| r.clamp(0.0, u8::MAX as f32).round() as u8)
-            .unwrap_or(0)
-    }
-
-    pub fn resolve_font_name(&mut self) {
-        let Some(requested_name) = self.font_name.clone() else {
-            return;
-        };
-
-        match find_matching_system_font_name(&requested_name) {
-            Some(matched) => self.font_name = Some(matched),
-            None => {
-                eprintln!(
-                    "Configured font '{requested_name}' was not found in system fonts; using default font"
-                );
-                self.font_name = None;
-            }
-        }
     }
 }
 

@@ -1,368 +1,293 @@
-use std::sync::{Arc, Mutex};
-
-use eframe::egui::{self, RichText, ScrollArea, ViewportCommand};
-
-use crate::cli::CliOptions;
-use crate::monitor::{position_window, MonitorGeometry};
-use crate::style::{
-    apply_opacity, as_opaque, body_font_id, install_configured_font, list_row_height,
+mod render;
+use crate::{cli::CliOptions, menu::Menu, monitor::*};
+use render::Renderer;
+use std::cell::RefCell;
+use windows::{
+    core::{w, Error, Result, HSTRING},
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{Controls::EM_SETSEL, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    },
 };
 
-enum Action {
-    Accept,
-    Cancel,
-}
+const BG: [u8; 4] = [27, 27, 27, 255];
+const FG: [u8; 4] = [220, 220, 220, 255];
 
-#[derive(Default)]
-pub struct SharedState {
-    pub accepted: bool,
-    pub result: String,
-}
-
-pub struct WhoaMenuApp {
-    all_items: Vec<String>,
-    all_items_normalized: Option<Vec<(String, String)>>,
-    filtered_items: Vec<String>,
-    query: String,
-    query_lower: String,
-    selected_index: usize,
-    input_piped: bool,
+struct View {
     options: CliOptions,
-    shared: Arc<Mutex<SharedState>>,
-    last_window_height: f32,
-    ensure_selected_visible: bool,
-    monitor: Option<MonitorGeometry>,
+    menu: RefCell<Menu>,
+    renderer: Renderer,
+    width: i32,
+    height: i32,
+    row: i32,
+    pitch: i32,
+    failure: RefCell<Option<Error>>,
 }
 
-impl WhoaMenuApp {
-    pub fn new(
-        cc: &eframe::CreationContext<'_>,
-        all_items: Vec<String>,
-        options: CliOptions,
-        input_piped: bool,
-        shared: Arc<Mutex<SharedState>>,
-        monitor: Option<MonitorGeometry>,
-    ) -> Self {
-        install_configured_font(&cc.egui_ctx, &options);
-        let opacity = options.transparency.unwrap_or(1.0);
+struct Window {
+    hwnd: HWND,
+    font: HFONT,
+}
+impl Drop for Window {
+    fn drop(&mut self) {
+        unsafe {
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(self.hwnd);
+            if !self.font.is_invalid() {
+                let _ = DeleteObject(self.font);
+            }
+        }
+    }
+}
 
-        let mut style = (*cc.egui_ctx.style()).clone();
-        style
-            .text_styles
-            .insert(egui::TextStyle::Body, body_font_id(&options));
-        cc.egui_ctx.set_style(style);
-
-        let mut visuals = egui::Visuals::dark();
-        visuals.window_stroke = egui::Stroke::NONE;
-        if let Some(bg) = options.normal_background {
-            let fill = apply_opacity(bg, opacity);
-            visuals.panel_fill = fill;
-            visuals.window_fill = fill;
-            visuals.extreme_bg_color = fill;
-            visuals.faint_bg_color = fill;
-        }
-        if let Some(fg) = options.normal_foreground {
-            visuals.override_text_color = Some(as_opaque(fg));
-        }
-        if let Some(sel_bg) = options.selected_background {
-            visuals.selection.bg_fill = apply_opacity(sel_bg, opacity);
-        }
-        if let Some(sel_fg) = options.selected_foreground {
-            visuals.selection.stroke.color = as_opaque(sel_fg);
-        }
-        visuals.widgets.noninteractive.bg_fill =
-            apply_opacity(visuals.widgets.noninteractive.bg_fill, opacity);
-        visuals.widgets.noninteractive.weak_bg_fill =
-            apply_opacity(visuals.widgets.noninteractive.weak_bg_fill, opacity);
-        visuals.widgets.inactive.bg_fill = apply_opacity(visuals.widgets.inactive.bg_fill, opacity);
-        visuals.widgets.inactive.weak_bg_fill =
-            apply_opacity(visuals.widgets.inactive.weak_bg_fill, opacity);
-        visuals.widgets.hovered.bg_fill = apply_opacity(visuals.widgets.hovered.bg_fill, opacity);
-        visuals.widgets.hovered.weak_bg_fill =
-            apply_opacity(visuals.widgets.hovered.weak_bg_fill, opacity);
-        visuals.widgets.active.bg_fill = apply_opacity(visuals.widgets.active.bg_fill, opacity);
-        visuals.widgets.active.weak_bg_fill =
-            apply_opacity(visuals.widgets.active.weak_bg_fill, opacity);
-        visuals.widgets.open.bg_fill = apply_opacity(visuals.widgets.open.bg_fill, opacity);
-        visuals.widgets.open.weak_bg_fill =
-            apply_opacity(visuals.widgets.open.weak_bg_fill, opacity);
-        cc.egui_ctx.set_visuals(visuals);
-        if options.transparency.is_some() {
-            eprintln!(
-                "Transparency debug: tr={:.3}, nb_alpha={:?}, sb_alpha={:?}, panel_alpha={}, textedit_alpha={}",
-                opacity,
-                options.normal_background.map(|c| c.a()),
-                options.selected_background.map(|c| c.a()),
-                cc.egui_ctx.style().visuals.panel_fill.a(),
-                cc.egui_ctx.style().visuals.widgets.inactive.bg_fill.a()
-            );
-        }
-
-        let all_items_normalized = (!options.case_sensitive).then(|| {
-            all_items
-                .iter()
-                .map(|item| (item.clone(), item.to_lowercase()))
-                .collect()
-        });
-
-        let mut app = Self {
-            all_items,
-            all_items_normalized,
-            filtered_items: Vec::new(),
-            query: String::new(),
-            query_lower: String::new(),
-            selected_index: 0,
-            input_piped,
+pub fn run(options: CliOptions, items: Vec<String>) -> Result<Option<String>> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let monitor = detect_monitor(options.monitor)
+            .or_else(|| detect_monitor(0))
+            .ok_or_else(Error::from_win32)?;
+        let scale = monitor.scale;
+        let size = (options.font_size as f32 * scale).clamp(1., monitor.size.1 * scale / 3.);
+        let row = (size * 1.5 + 4. * scale).ceil() as i32;
+        let width = (720_f32.min(monitor.size.0) * scale).round() as i32;
+        let screen = (monitor.size.1 * scale).round() as i32;
+        let spacing = (options.vertical_spacing as f32 * scale)
+            .min(screen as f32)
+            .round() as i32;
+        let pitch = row + spacing;
+        let rows = if items.is_empty() {
+            0
+        } else {
+            options.lines.min(((screen - row + spacing) / pitch).max(1))
+        };
+        let height = row + rows * pitch - if rows > 0 { spacing } else { 0 };
+        let Point(x, y) = window_position_for_monitor(
+            &monitor,
+            width as f32 / scale,
+            height as f32 / scale,
+            options.bottom,
+            options.top,
+        );
+        let renderer = Renderer::new(&options, size, width, row)?;
+        let menu = RefCell::new(Menu::new(
+            items,
+            options.case_sensitive,
+            rows.max(1) as usize,
+        ));
+        let view = View {
             options,
-            shared,
-            last_window_height: 0.0,
-            ensure_selected_visible: true,
-            monitor,
+            menu,
+            renderer,
+            width,
+            height,
+            row,
+            pitch,
+            failure: RefCell::default(),
         };
-        app.apply_filter();
-        app
-    }
-
-    fn apply_filter(&mut self) {
-        self.filtered_items = if self.options.case_sensitive {
-            self.all_items
-                .iter()
-                .filter(|item| self.matches(item, None))
-                .cloned()
-                .collect()
-        } else {
-            self.all_items_normalized
-                .as_ref()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter(|(original, normalized)| self.matches(original, Some(normalized)))
-                        .map(|(original, _)| original.clone())
-                        .collect()
-                })
-                .unwrap_or_default()
+        let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            lpszClassName: w!("WhoaMenu"),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            ..Default::default()
         };
-
-        if self.filtered_items.is_empty() {
-            self.selected_index = 0;
-        } else if self.selected_index >= self.filtered_items.len() {
-            self.selected_index = self.filtered_items.len() - 1;
+        if RegisterClassW(&class) == 0 {
+            return Err(Error::from_win32());
         }
-
-        self.ensure_selected_visible = true;
-    }
-
-    fn matches(&self, item: &str, item_normalized: Option<&str>) -> bool {
-        if self.options.case_sensitive {
-            item.contains(&self.query)
-        } else {
-            item_normalized
-                .unwrap_or(item)
-                .contains(self.query_lower.as_str())
+        let opacity = view.options.transparency.unwrap_or(1.);
+        let mut flags = WS_EX_TOPMOST;
+        if opacity < 1. {
+            flags |= WS_EX_LAYERED;
         }
-    }
-
-    fn refresh_query_cache(&mut self) {
-        if self.options.case_sensitive {
-            return;
+        let hwnd = CreateWindowExW(
+            flags,
+            class.lpszClassName,
+            w!("whoamenu"),
+            WS_POPUP | WS_CLIPCHILDREN,
+            (x * scale).round() as i32,
+            (y * scale).round() as i32,
+            width,
+            height,
+            None,
+            None,
+            instance,
+            None,
+        )?;
+        // The window is destroyed before the stack-owned view on every exit path.
+        let mut window = Window {
+            hwnd,
+            font: HFONT::default(),
+        };
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &view as *const View as isize);
+        if opacity < 1. {
+            SetLayeredWindowAttributes(
+                hwnd,
+                COLORREF(0),
+                (opacity * 255.).round() as u8,
+                LWA_ALPHA,
+            )?;
         }
-        self.query_lower = self.query.to_lowercase();
-    }
-
-    fn move_selection(&mut self, delta: i32) {
-        if self.filtered_items.is_empty() {
-            return;
-        }
-
-        let current = self.selected_index as i32;
-        let max_index = (self.filtered_items.len() - 1) as i32;
-        let next = (current + delta).clamp(0, max_index);
-        self.selected_index = next as usize;
-        self.ensure_selected_visible = true;
-    }
-
-    fn accept_selection(&self, ctx: &egui::Context) {
-        let selected = self
-            .filtered_items
-            .get(self.selected_index)
-            .cloned()
-            .unwrap_or_else(|| self.query.trim().to_string());
-
-        let accepted = !selected.trim().is_empty();
-        if accepted && self.options.clip {
-            ctx.copy_text(selected.clone());
-        }
-
-        let mut state = self.shared.lock().expect("shared state poisoned");
-        state.accepted = accepted;
-        state.result = selected;
-    }
-
-    fn cancel_selection(&self) {
-        let mut state = self.shared.lock().expect("shared state poisoned");
-        state.accepted = false;
-        state.result.clear();
-    }
-
-    fn handle_global_keys(&mut self, ctx: &egui::Context) -> Option<Action> {
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            return Some(Action::Cancel);
-        }
-
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-            self.move_selection(1);
-        }
-
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-            self.move_selection(-1);
-        }
-
-        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-            return Some(Action::Accept);
-        }
-
-        None
-    }
-
-    fn render_prompt_row(&mut self, ui: &mut egui::Ui) -> f32 {
-        let prompt_row = ui.horizontal(|ui| {
-            ui.label(RichText::new(&self.options.prompt).size(self.options.font_size as f32));
-
-            let text_edit = egui::TextEdit::singleline(&mut self.query)
-                .desired_width(f32::INFINITY)
-                .font(egui::TextStyle::Body)
-                .margin(egui::vec2(0.0, 0.0));
-            let response = ui.add(text_edit);
-            if response.changed() {
-                self.refresh_query_cache();
-                self.apply_filter();
+        let diameter = (view.options.corner_radius.unwrap_or_default() * 2. * scale).round() as i32;
+        if diameter > 0 {
+            let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
+            if SetWindowRgn(hwnd, region, false) == 0 {
+                let _ = DeleteObject(region);
             }
-            response.request_focus();
-        });
-
-        prompt_row.response.rect.height()
-    }
-
-    fn render_list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> f32 {
-        if !self.input_piped {
-            return 0.0;
         }
-
-        let row_height = list_row_height(ctx, &self.options).ceil();
-        let visible_rows = self.options.lines as usize;
-        let row_spacing = self.options.vertical_spacing as f32;
-        let visible_row_gaps = visible_rows.saturating_sub(1) as f32;
-        let list_height =
-            (visible_rows as f32 * row_height + visible_row_gaps * row_spacing).max(0.0);
-
-        let list_container = ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), list_height),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ScrollArea::vertical()
-                    .max_height(list_height)
-                    .show(ui, |ui| {
-                        let last_index = self.filtered_items.len().saturating_sub(1);
-                        for (index, item) in self.filtered_items.iter().enumerate() {
-                            let selected = index == self.selected_index;
-                            let row_width = ui.available_width();
-                            let (rect, response) = ui.allocate_exact_size(
-                                egui::vec2(row_width, row_height),
-                                egui::Sense::click(),
-                            );
-
-                            if selected {
-                                ui.painter()
-                                    .rect_filled(rect, 0.0, ui.visuals().selection.bg_fill);
-                                if self.ensure_selected_visible {
-                                    ui.scroll_to_rect(rect, None);
-                                }
-                            }
-
-                            let text_color = if selected {
-                                ui.visuals().selection.stroke.color
-                            } else {
-                                ui.visuals().text_color()
-                            };
-
-                            ui.painter().text(
-                                egui::pos2(rect.left(), rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                item,
-                                body_font_id(&self.options),
-                                text_color,
-                            );
-
-                            if response.clicked() {
-                                self.selected_index = index;
-                                self.ensure_selected_visible = true;
-                                self.accept_selection(ctx);
-                                ctx.send_viewport_cmd(ViewportCommand::Close);
-                            }
-
-                            if row_spacing > 0.0 && index < last_index {
-                                ui.add_space(row_spacing);
-                            }
-                        }
-                    });
-            },
+        let left = view.renderer.prompt_width;
+        let inset = ((row as f32 - size * 1.3) / 2.).max(0.) as i32;
+        let edit = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("EDIT"),
+            w!(""),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            left,
+            inset,
+            width - left,
+            row - inset,
+            hwnd,
+            None,
+            instance,
+            None,
+        )?;
+        window.font = CreateFontW(
+            -(size.round() as i32),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            0,
+            0,
+            0,
+            0,
+            &view.renderer.family,
         );
-
-        self.ensure_selected_visible = false;
-        list_container.response.rect.height()
-    }
-
-    fn resize_and_reposition(&mut self, ctx: &egui::Context, content_height: f32) {
-        let target_height = content_height.ceil();
-        if (target_height - self.last_window_height).abs() <= 0.5 {
-            return;
-        }
-
-        self.last_window_height = target_height;
-        let viewport_width = ctx.screen_rect().width().max(720.0);
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(
-            viewport_width,
-            target_height,
-        )));
-        position_window(
-            ctx,
-            viewport_width,
-            target_height,
-            self.options.bottom,
-            self.options.top,
-            self.monitor.as_ref(),
-        );
+        SendMessageW(edit, WM_SETFONT, WPARAM(window.font.0 as usize), LPARAM(1));
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(edit);
+        event_loop(&view, hwnd, edit)
     }
 }
 
-impl eframe::App for WhoaMenuApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if let Some(action) = self.handle_global_keys(ctx) {
-            match action {
-                Action::Accept => self.accept_selection(ctx),
-                Action::Cancel => self.cancel_selection(),
-            }
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-            return;
+unsafe fn event_loop(view: &View, hwnd: HWND, edit: HWND) -> Result<Option<String>> {
+    let mut msg = MSG::default();
+    loop {
+        let status = GetMessageW(&mut msg, None, 0, 0).0;
+        if status < 0 {
+            return Err(Error::from_win32());
         }
-
-        let panel_frame = egui::Frame::default()
-            .fill(ctx.style().visuals.panel_fill)
-            .corner_radius(egui::CornerRadius::same(self.options.corner_radius_px()))
-            .inner_margin(egui::Margin::same(0))
-            .outer_margin(egui::Margin::same(0));
-        let panel_vertical_margin = panel_frame.total_margin().sum().y;
-        let mut panel_content_height = 0.0_f32;
-
-        egui::CentralPanel::default()
-            .frame(panel_frame)
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                let prompt_row_height = self.render_prompt_row(ui);
-                let list_height = self.render_list(ui, ctx);
-                panel_content_height = prompt_row_height + list_height;
-            });
-
-        self.resize_and_reposition(ctx, panel_content_height + panel_vertical_margin + 2.0);
+        if status == 0 {
+            return match view.failure.take() {
+                Some(e) => Err(e),
+                None => Ok(None),
+            };
+        }
+        match msg.message {
+            WM_KEYDOWN if msg.hwnd == edit => match VIRTUAL_KEY(msg.wParam.0 as u16) {
+                VK_ESCAPE => return Ok(None),
+                VK_RETURN => break,
+                VK_UP | VK_DOWN => {
+                    view.menu
+                        .borrow_mut()
+                        .navigate(if msg.wParam.0 == VK_UP.0 as usize {
+                            -1
+                        } else {
+                            1
+                        });
+                    let _ = InvalidateRect(hwnd, None, false);
+                    continue;
+                }
+                _ => {}
+            },
+            WM_MOUSEWHEEL => {
+                let delta = (msg.wParam.0 >> 16) as i16;
+                view.menu.borrow_mut().scroll(-3 * delta.signum() as isize);
+                let _ = InvalidateRect(hwnd, None, false);
+                continue;
+            }
+            WM_LBUTTONDOWN if msg.hwnd == hwnd => {
+                let y = (msg.lParam.0 >> 16) as i16 as i32 - view.row;
+                if y >= 0 && y % view.pitch < view.row {
+                    let index = view
+                        .menu
+                        .borrow()
+                        .visible()
+                        .nth((y / view.pitch) as usize)
+                        .map(|(i, _)| i);
+                    if let Some(i) = index {
+                        view.menu.borrow_mut().selected = i;
+                        break;
+                    }
+                }
+                let _ = SetFocus(edit);
+                continue;
+            }
+            _ => {}
+        }
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
+    let value = view.menu.borrow().accept();
+    if let Some(s) = value.as_ref().filter(|_| view.options.clip) {
+        SetWindowTextW(edit, &HSTRING::from(s.as_str()))?;
+        SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(-1));
+        SendMessageW(edit, WM_COPY, WPARAM(0), LPARAM(0));
+    }
+    Ok(value)
+}
+
+fn rgb([r, g, b, _]: [u8; 4]) -> COLORREF {
+    COLORREF(u32::from_le_bytes([r, g, b, 0]))
+}
+
+unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // Creation messages arrive before run installs the view.
+    let Some(view) = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const View).as_ref() else {
+        return DefWindowProcW(hwnd, msg, w, l);
+    };
+    match msg {
+        WM_SETFOCUS => {
+            if let Ok(edit) = GetWindow(hwnd, GW_CHILD) {
+                let _ = SetFocus(edit);
+            }
+        }
+        WM_CLOSE => PostQuitMessage(0),
+        WM_COMMAND if (w.0 >> 16) as u32 == EN_CHANGE => {
+            let edit = HWND(l.0 as _);
+            let mut buf = vec![0; GetWindowTextLengthW(edit) as usize + 1];
+            let len = GetWindowTextW(edit, &mut buf) as usize;
+            view.menu
+                .borrow_mut()
+                .filter(String::from_utf16_lossy(&buf[..len]));
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        WM_CTLCOLOREDIT => {
+            let dc = HDC(w.0 as _);
+            let bg = rgb(view.options.normal_background.unwrap_or(BG));
+            SetBkColor(dc, bg);
+            SetTextColor(dc, rgb(view.options.normal_foreground.unwrap_or(FG)));
+            SetDCBrushColor(dc, bg);
+            return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
+        }
+        WM_PAINT => {
+            let mut paint = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut paint);
+            let result = view.renderer.paint(dc, view);
+            let _ = EndPaint(hwnd, &paint);
+            if let Err(err) = result {
+                view.failure.replace(Some(err));
+                PostQuitMessage(1);
+            }
+        }
+        _ => return DefWindowProcW(hwnd, msg, w, l),
+    }
+    LRESULT(0)
 }

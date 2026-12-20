@@ -70,14 +70,6 @@ Try this in PowerShell 7 to check Unicode input and output.
 
 ## Build
 
-Build on Windows 10 (version 1703 or newer) or Windows 11 with Rust and the Windows SDK.
-
-```bash
-cargo build
-```
-
-Release build:
-
-```bash
-cargo build --release
-```
+In Git Bash, run `./build.sh` for development or `./build.sh release` for production.
+See the [build instructions](bill.MD) for prerequisites, PowerShell commands,
+and Linux cross-compilation.

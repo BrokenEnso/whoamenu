@@ -74,5 +74,5 @@ Enter to check the output and clipboard.
 ## Build
 
 In Git Bash, run `./build.sh` for development or `./build.sh release` for production.
-See the [build instructions](bill.MD) for prerequisites, PowerShell commands,
+See the [build instructions](build.md) for prerequisites, PowerShell commands,
 and Linux cross-compilation.

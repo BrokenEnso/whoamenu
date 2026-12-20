@@ -178,16 +178,9 @@ impl Renderer {
             );
         }
         if focused && anchor == caret {
-            let start = (origin + x).round();
-            self.target.FillRectangle(
-                &D2D_RECT_F {
-                    left: start,
-                    right: start + 1.,
-                    top: 2.,
-                    bottom: height - 2.,
-                },
-                &self.brush,
-            );
+            // Win32 owns the blinking caret. Match its edit-relative position
+            // to DirectWrite's glyph advances, including fallback emoji.
+            let _ = SetCaretPos((x - scroll).round() as i32, 0);
         }
         self.target.PopAxisAlignedClip();
         Ok(())

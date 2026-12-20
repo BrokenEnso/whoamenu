@@ -184,6 +184,9 @@ pub fn run(options: CliOptions, items: Vec<String>) -> Result<Option<String>> {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(edit);
+        // Finish the themed first frame before waiting for input.
+        let _ = InvalidateRect(hwnd, None, false);
+        let _ = UpdateWindow(hwnd);
         event_loop(&view, hwnd, edit)
     }
 }
@@ -283,12 +286,26 @@ unsafe fn event_loop(view: &View, hwnd: HWND, edit: HWND) -> Result<Option<Strin
     Ok(value)
 }
 
+fn rgb([r, g, b, _]: [u8; 4]) -> COLORREF {
+    COLORREF(u32::from_le_bytes([r, g, b, 0]))
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // Creation messages arrive before run installs the view.
     let Some(view) = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const View).as_ref() else {
         return DefWindowProcW(hwnd, msg, w, l);
     };
     match msg {
+        WM_CTLCOLOREDIT => {
+            // The edit can erase its own background on initial focus before
+            // the parent has painted the DirectWrite input row.
+            let dc = HDC(w.0 as _);
+            let background = rgb(view.options.normal_background.unwrap_or(BG));
+            SetBkColor(dc, background);
+            SetTextColor(dc, rgb(view.options.normal_foreground.unwrap_or(FG)));
+            SetDCBrushColor(dc, background);
+            return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
+        }
         WM_SETFOCUS => {
             if let Ok(edit) = GetWindow(hwnd, GW_CHILD) {
                 let _ = SetFocus(edit);

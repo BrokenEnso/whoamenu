@@ -1,3 +1,4 @@
+mod input;
 mod render;
 use crate::{cli::CliOptions, menu::Menu, monitor::*};
 use render::Renderer;
@@ -19,6 +20,7 @@ struct View {
     options: CliOptions,
     menu: RefCell<Menu>,
     renderer: Renderer,
+    input: input::Input,
     width: i32,
     height: i32,
     row: i32,
@@ -80,6 +82,7 @@ pub fn run(options: CliOptions, items: Vec<String>) -> Result<Option<String>> {
             options,
             menu,
             renderer,
+            input: input::Input::default(),
             width,
             height,
             row,
@@ -153,6 +156,14 @@ pub fn run(options: CliOptions, items: Vec<String>) -> Result<Option<String>> {
             instance,
             None,
         )?;
+        // Keep native keyboard, IME and clipboard handling. An empty window
+        // region lets the parent paint and hit-test the entire input row.
+        let region = CreateRectRgn(0, 0, 0, 0);
+        if region.is_invalid() || SetWindowRgn(edit, region, false) == 0 {
+            let err = Error::from_win32();
+            let _ = DeleteObject(region);
+            return Err(err);
+        }
         window.font = CreateFontW(
             -(size.round() as i32),
             0,
@@ -192,6 +203,11 @@ unsafe fn event_loop(view: &View, hwnd: HWND, edit: HWND) -> Result<Option<Strin
         }
         match msg.message {
             WM_KEYDOWN if msg.hwnd == edit => match VIRTUAL_KEY(msg.wParam.0 as u16) {
+                VK_A if GetKeyState(VK_CONTROL.0 as i32) < 0 => {
+                    SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(-1));
+                    let _ = InvalidateRect(hwnd, None, false);
+                    continue;
+                }
                 VK_ESCAPE => return Ok(None),
                 VK_RETURN => break,
                 VK_UP | VK_DOWN => {
@@ -213,8 +229,27 @@ unsafe fn event_loop(view: &View, hwnd: HWND, edit: HWND) -> Result<Option<Strin
                 let _ = InvalidateRect(hwnd, None, false);
                 continue;
             }
+            WM_LBUTTONUP if GetCapture() == hwnd => {
+                let _ = ReleaseCapture();
+                continue;
+            }
+            WM_MOUSEMOVE if GetCapture() == hwnd => {
+                let x = msg.lParam.0 as i16 as i32 - view.renderer.prompt_width;
+                view.input.select_at(edit, x as f32, true)?;
+                let _ = InvalidateRect(hwnd, None, false);
+                continue;
+            }
             WM_LBUTTONDOWN if msg.hwnd == hwnd => {
                 let y = (msg.lParam.0 >> 16) as i16 as i32 - view.row;
+                let x = msg.lParam.0 as i16 as i32 - view.renderer.prompt_width;
+                if y < 0 && x >= 0 {
+                    let _ = SetFocus(edit);
+                    SetCapture(hwnd);
+                    view.input
+                        .select_at(edit, x as f32, GetKeyState(VK_SHIFT.0 as i32) < 0)?;
+                    let _ = InvalidateRect(hwnd, None, false);
+                    continue;
+                }
                 if y >= 0 && y % view.pitch < view.row {
                     let index = view
                         .menu
@@ -234,6 +269,10 @@ unsafe fn event_loop(view: &View, hwnd: HWND, edit: HWND) -> Result<Option<Strin
         }
         let _ = TranslateMessage(&msg);
         DispatchMessageW(&msg);
+        // Moving the caret or changing the selection does not send EN_CHANGE.
+        if msg.hwnd == edit && matches!(msg.message, WM_KEYDOWN | WM_CHAR | WM_IME_COMPOSITION) {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
     }
     let value = view.menu.borrow().accept();
     if let Some(s) = value.as_ref().filter(|_| view.options.clip) {
@@ -242,10 +281,6 @@ unsafe fn event_loop(view: &View, hwnd: HWND, edit: HWND) -> Result<Option<Strin
         SendMessageW(edit, WM_COPY, WPARAM(0), LPARAM(0));
     }
     Ok(value)
-}
-
-fn rgb([r, g, b, _]: [u8; 4]) -> COLORREF {
-    COLORREF(u32::from_le_bytes([r, g, b, 0]))
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -259,28 +294,46 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 let _ = SetFocus(edit);
             }
         }
+        WM_ACTIVATE => {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
         WM_CLOSE => PostQuitMessage(0),
         WM_COMMAND if (w.0 >> 16) as u32 == EN_CHANGE => {
             let edit = HWND(l.0 as _);
             let mut buf = vec![0; GetWindowTextLengthW(edit) as usize + 1];
             let len = GetWindowTextW(edit, &mut buf) as usize;
+            match view.renderer.input_layout(&buf[..len], view.row) {
+                Ok(layout) => {
+                    view.input.layout.replace(layout);
+                }
+                Err(err) => {
+                    view.failure.replace(Some(err));
+                    PostQuitMessage(1);
+                }
+            }
             view.menu
                 .borrow_mut()
                 .filter(String::from_utf16_lossy(&buf[..len]));
             let _ = InvalidateRect(hwnd, None, false);
         }
-        WM_CTLCOLOREDIT => {
-            let dc = HDC(w.0 as _);
-            let bg = rgb(view.options.normal_background.unwrap_or(BG));
-            SetBkColor(dc, bg);
-            SetTextColor(dc, rgb(view.options.normal_foreground.unwrap_or(FG)));
-            SetDCBrushColor(dc, bg);
-            return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
+        WM_CONTEXTMENU if w.0 == hwnd.0 as usize && l.0 != -1 => {
+            let mut point = POINT {
+                x: l.0 as i16 as i32,
+                y: (l.0 >> 16) as i16 as i32,
+            };
+            let _ = ScreenToClient(hwnd, &mut point);
+            if point.y < view.row && point.x >= view.renderer.prompt_width {
+                if let Ok(edit) = GetWindow(hwnd, GW_CHILD) {
+                    SendMessageW(edit, WM_CONTEXTMENU, WPARAM(edit.0 as usize), l);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
         }
         WM_PAINT => {
             let mut paint = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut paint);
-            let result = view.renderer.paint(dc, view);
+            let result =
+                GetWindow(hwnd, GW_CHILD).and_then(|edit| view.renderer.paint(dc, view, edit));
             let _ = EndPaint(hwnd, &paint);
             if let Err(err) = result {
                 view.failure.replace(Some(err));

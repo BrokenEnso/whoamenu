@@ -57,12 +57,15 @@ Command-line flags always override values from the configuration file.
 
 ## Rendering
 
-The prompt and menu rows use Direct2D and DirectWrite with color fonts enabled.
+The prompt, search field, and menu rows use Direct2D and DirectWrite with color fonts enabled.
 Windows supplies fallback glyphs for the selected font. Emoji coverage depends on
-the installed Windows fonts. The native single-line edit control may display
-emoji in monochrome. Window opacity applies to text and backgrounds together.
+the installed Windows fonts. Win32 handles text entry and clipboard operations.
+DirectWrite positions the caret and selection using the displayed glyphs.
+Window opacity applies to text and backgrounds together.
 
-Try this in PowerShell 7 to check Unicode input and output.
+Try this in PowerShell 7. Paste 🚀 into the search field or use the Windows
+emoji picker (Win + period). Compare it with the matching row, then press
+Enter to check the output and clipboard.
 
 ```powershell
 "🚀 Launch", "👩🏽‍💻 Editor", "❤️ Favorites" | whoamenu -p "Choose " -fn "Consolas" -clip

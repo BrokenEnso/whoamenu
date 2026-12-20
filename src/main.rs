@@ -1,5 +1,7 @@
 mod cli;
 mod config;
+#[cfg(any(windows, test))]
+mod input;
 mod menu;
 mod monitor;
 mod style;

@@ -60,3 +60,27 @@ Use the same `./build.sh` and `./build.sh release` commands. On Linux the
 script targets Windows x64, so the executables are under
 `target/x86_64-pc-windows-gnu/debug/` and
 `target/x86_64-pc-windows-gnu/release/`. Run them on Windows to test the GUI.
+
+## Publishing a GitHub release
+
+After merging the workflow into `main`, push a new version tag starting with
+`v` on a commit reachable from `main`. For example, replace `vX.Y.Z` with
+the new version before running these commands.
+
+```bash
+git fetch origin main
+git tag -a vX.Y.Z origin/main -m "Release vX.Y.Z"
+git push origin refs/tags/vX.Y.Z
+```
+
+**Pushing the tag publishes a release automatically.** You can also publish
+a release from GitHub using a new `v` tag on `main`. The workflow runs the
+tests on Windows and attaches two files to the release.
+
+- `whoamenu.exe` is the standalone Windows x64 executable.
+- `whoamenu-source.zip` contains all tracked files from the tagged commit,
+  including the Rust sources, Cargo.lock, build scripts, and examples.
+  It excludes Git history, build outputs, and downloaded dependencies.
+
+GitHub also lists its own source archives. Rerunning the workflow updates
+the two named assets on an existing release and preserves its release notes.

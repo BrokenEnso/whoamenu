@@ -1,49 +1,67 @@
-name: Build Windows Release Artifact
+name: Publish Windows release
 
 on:
   push:
     tags:
       - 'v*'
+  release:
+    types: [published]
+
+# Publishing through the GitHub UI can trigger both events for the same tag.
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
 
 jobs:
   build-windows-release:
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
 
     steps:
-      - name: Check out source
+      - name: Check out tagged source and main history
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Ensure tag commit is on main
-        shell: bash
         run: |
-          git fetch origin main --depth=1
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/main"; then
-            echo "Tag commit is not reachable from main."
+          git merge-base --is-ancestor HEAD origin/main || {
+            echo "::error::Tag commit is not reachable from main."
             exit 1
-          fi
+          }
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build win-x64 release
-        run: cargo build --release --locked
-
-      - name: Prepare release artifact directory
-        shell: pwsh
+      - name: Test and build Windows x64 executable
         run: |
-          New-Item -ItemType Directory -Path "publish/win-x64" -Force | Out-Null
-          Copy-Item "target/release/whoamenu.exe" "publish/win-x64/whoamenu.exe" -Force
+          cargo test --locked
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          test -s target/x86_64-pc-windows-msvc/release/whoamenu.exe
 
-      - name: Create zip archive
-        shell: pwsh
+      - name: Archive tracked source from the build commit
+        run: git archive --format=zip --prefix=whoamenu/ --output=whoamenu-source.zip HEAD
+
+      - name: Attach executable and source ZIP to GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $zipName = "whoamenu-${{ github.ref_name }}-win-x64.zip"
-          Compress-Archive -Path "publish/win-x64/*" -DestinationPath $zipName
+          tag="$GITHUB_REF_NAME"
+          if [[ "$(git rev-parse HEAD)" != "$(git rev-parse "refs/tags/$tag^{commit}")" ]]; then
+            echo "::error::Checked-out commit does not match the release tag."
+            exit 1
+          fi
 
-      - name: Upload zip artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: whoamenu-${{ github.ref_name }}-win-x64
-          path: whoamenu-${{ github.ref_name }}-win-x64.zip
+          assets=(target/x86_64-pc-windows-msvc/release/whoamenu.exe whoamenu-source.zip)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${assets[@]}" --clobber
+          else
+            gh release create "$tag" "${assets[@]}" --verify-tag --generate-notes
+          fi
